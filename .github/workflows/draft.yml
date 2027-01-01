@@ -1,0 +1,46 @@
+name: Prepare Portuguese draft
+on:
+  push:
+    branches: [localization/pt-br-draft]
+permissions:
+  contents: read
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: pip install ctranslate2 sentencepiece
+      - run: |
+          python -u - <<'PY'
+          import json,urllib.request,zipfile,pathlib,ctranslate2,sentencepiece,re,base64,gzip
+          idx=json.load(urllib.request.urlopen('https://raw.githubusercontent.com/argosopentech/argospm-index/main/index.json'))
+          model=next(x for x in idx if x.get('from_code')=='en' and x.get('to_code')=='pt')
+          print(model)
+          for link in model['links']:
+            try:
+              urllib.request.urlretrieve(link,'pt.zip')
+              with zipfile.ZipFile('pt.zip') as z: z.extractall('pt')
+              break
+            except Exception as e: print(e)
+          p=next(pathlib.Path('pt').rglob('sentencepiece.model'))
+          sp=sentencepiece.SentencePieceProcessor(model_file=str(p))
+          tr=ctranslate2.Translator(str(p.parent/'model'),device='cpu',compute_type='int8',intra_threads=4)
+          a,b=[json.load(open('assets/lang/'+i+'.json')) for i in ['English','Brazilian']]
+          lines=list(dict.fromkeys(s for k,v in a.items() if k not in b for s in v.split('\n') if s.strip()))
+          pat=re.compile(r'\{[^{}]+\}|%[-+#0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXeEfgGcsp%]')
+          def mask(s):
+            i=iter(range(101,200))
+            return pat.sub(lambda m:str(next(i)),s)
+          d={}
+          for i in range(0,len(lines),64):
+            chunk=lines[i:i+64]
+            results=tr.translate_batch([sp.encode(mask(s),out_type=str) for s in chunk],beam_size=3,max_decoding_length=220)
+            for s,res in zip(chunk,results):
+              d[s]=sp.decode(res.hypotheses[0])
+            print(i)
+          data=base64.b64encode(gzip.compress(json.dumps(list(d.values()),ensure_ascii=False).encode())).decode()
+          for i in range(0,len(data),3000): print('PTDATA'+data[i:i+3000])
+          PY
