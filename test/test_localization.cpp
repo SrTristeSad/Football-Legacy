@@ -127,11 +127,11 @@ TEST(LanguageFilesTest, BothLanguagesHaveTheSameKeysAndPlaceholders)
   }
 }
 
-TEST_F(LanguageFormatTest, BrazilianPortuguesePackAndEnglishFallback)
+TEST_F(LanguageFormatTest, BrazilianPortuguesePackIsComplete)
 {
   const auto english = languageFile("English.json");
   const auto brazilian = languageFile("Brazilian.json");
-  ASSERT_FALSE(brazilian.empty());
+  ASSERT_EQ(english.size(), brazilian.size());
   for (const auto& [key, value] : brazilian.items())
   {
     ASSERT_TRUE(english.contains(key)) << key;
@@ -146,15 +146,12 @@ TEST_F(LanguageFormatTest, BrazilianPortuguesePackAndEnglishFallback)
   ASSERT_TRUE(manager.loadLanguage(Language::BR));
   EXPECT_EQ(manager.current(), Language::BR);
   EXPECT_FALSE(manager.status().file_failed);
-  EXPECT_EQ(manager.status().missing_keys, english.size() - brazilian.size());
+  EXPECT_EQ(manager.status().missing_keys, 0U);
   EXPECT_STREQ(LOC("MENU_NEW_GAME"), "Novo jogo");
   EXPECT_EQ(NumberFormat::grouped(38'500), "38.500");
   EXPECT_EQ(NumberFormat::decimal(7.25, 1), "7,2");
-  for (const auto& [key, value] : english.items())
-  {
-    if (!brazilian.contains(key))
-      EXPECT_EQ(std::string(LOC(key.c_str())), value.get<std::string>()) << key;
-  }
+  EXPECT_EQ(formatLocalized("WORLD_COUNT_ERRORS", {"1"}), "1 erro");
+  EXPECT_EQ(formatLocalized("WORLD_COUNT_ERRORS", {"2"}), "2 erros");
 }
 
 TEST(LanguageFilesTest, EveryPackLeagueAndCupHasADisplayName)
