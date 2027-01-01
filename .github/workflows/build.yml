@@ -1,0 +1,407 @@
+# Reusable build: Release build, headless tests, package and package smoke
+# test on Linux, macOS and Windows. Called by ci.yml (every push/PR) and
+# release.yml (tags). See docs/development/release.md.
+name: Build packages
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: >-
+          Version stamped into the game and packages (a leading "v" is
+          dropped); empty for the project version in CMakeLists.txt. Its
+          numbers must equal the project version.
+        type: string
+        default: ""
+      run-tests:
+        description: Run the full test suite; release packaging uses package smoke checks.
+        type: boolean
+        default: true
+      retention-days:
+        description: Days to keep the uploaded package artifacts
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_TYPE: Release
+  # Headless SDL for tests and smoke runs (SDL3 name and legacy name).
+  SDL_VIDEO_DRIVER: dummy
+  SDL_VIDEODRIVER: dummy
+  SDL_AUDIO_DRIVER: dummy
+  SDL_AUDIODRIVER: dummy
+  CTEST_LABEL_EXCLUDE: playtest|monkey|slow
+  # Self-contained packages: vendored FreeType/HarfBuzz and a static SQLite.
+  FM_PACKAGE_OPTIONS: >-
+    -DSDLTTF_VENDORED=ON
+    -DCMAKE_DISABLE_FIND_PACKAGE_SQLite3=ON
+  CCACHE_MAXSIZE: 500M
+
+jobs:
+  linux:
+    name: Linux x86_64 (GCC 14)
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version=$(packaging/release_version.sh "$INPUT_VERSION")
+          echo "Building version $version"
+          echo "FM_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install toolchain and SDL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 ninja-build ccache pkg-config file \
+            libasound2-dev libpulse-dev libaudio-dev libjack-dev libsndio-dev \
+            libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev \
+            libgles2-mesa-dev libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev \
+            libudev-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/_deps/*-src
+          key: fetchcontent-sources-v2-${{ github.repository }}-linux-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-linux-gcc14-${{ github.sha }}
+          restore-keys: ccache-linux-gcc14-
+
+      - name: Configure
+        run: |
+          # shellcheck disable=SC2086 # FM_PACKAGE_OPTIONS is a flag list
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+            -DBUILD_TESTING=${{ inputs.run-tests && 'ON' || 'OFF' }} \
+            -DFM_VERSION="$FM_VERSION" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc" \
+            $FM_PACKAGE_OPTIONS
+
+      - name: Build
+        run: cmake --build build --parallel 4 ${{ !inputs.run-tests && '--target FootballManagement fm_lab' || '' }}
+
+      - name: Test (headless, excluding playtest/monkey/slow)
+        if: inputs.run-tests
+        run: >
+          ctest --test-dir build --output-on-failure --parallel 2
+          --timeout 900 -L "unit|scenario" -LE "$CTEST_LABEL_EXCLUDE"
+
+      - name: Smoke test normal install
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/xdg-data-install
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/install"
+          packaging/smoke_test.sh "$RUNNER_TEMP/install" \
+            "$RUNNER_TEMP/install/bin/Player12" \
+            "$XDG_DATA_HOME/FlavioMili/FootballManagement"
+
+      - name: Package (tar.gz)
+        run: cpack --config build/CPackConfig.cmake -B dist
+
+      - name: Package (AppImage)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          LINUXDEPLOY_URL: https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          LINUXDEPLOY_SHA256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+        run: |
+          curl --proto "=https" --proto-redir "=https" -fsSL -o "$RUNNER_TEMP/linuxdeploy" "$LINUXDEPLOY_URL"
+          echo "$LINUXDEPLOY_SHA256  $RUNNER_TEMP/linuxdeploy" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/linuxdeploy"
+          cmake --install build --component game --strip --prefix "$RUNNER_TEMP/AppDir/usr"
+          (cd "$RUNNER_TEMP" && LINUXDEPLOY_OUTPUT_VERSION="$FM_VERSION" \
+            "$RUNNER_TEMP/linuxdeploy" --appdir AppDir \
+            --executable AppDir/usr/bin/Player12 \
+            --desktop-file AppDir/usr/share/applications/footballmanagement.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/scalable/apps/footballmanagement.svg \
+            --output appimage)
+          mv "$RUNNER_TEMP"/*.AppImage "dist/Player12-$FM_VERSION-linux-x86_64.AppImage"
+
+      - name: Smoke test extracted package
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/xdg-data
+        run: |
+          mkdir -p "$RUNNER_TEMP/extract"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/extract"
+          pkg=$(find "$RUNNER_TEMP/extract" -mindepth 1 -maxdepth 1 -type d)
+          ldd "$pkg/bin/Player12"
+          packaging/smoke_test.sh "$pkg" "$pkg/bin/Player12" \
+            "$XDG_DATA_HOME/FlavioMili/FootballManagement"
+
+      # Runners have no FUSE: check the AppImage's own contents and AppRun
+      # through the extracted image instead of mounting it.
+      - name: Smoke test AppImage
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/xdg-data-appimage
+        run: |
+          appimage=$(realpath dist/*.AppImage)
+          mkdir -p "$RUNNER_TEMP/appimage"
+          (cd "$RUNNER_TEMP/appimage" && "$appimage" --appimage-extract > /dev/null)
+          root="$RUNNER_TEMP/appimage/squashfs-root"
+          grep -x "X-AppImage-Version=$FM_VERSION" "$root"/*.desktop
+          packaging/smoke_test.sh "$root" "$root/AppRun" \
+            "$XDG_DATA_HOME/FlavioMili/FootballManagement"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  macos:
+    name: macOS arm64 (LLVM 20)
+    runs-on: macos-15
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version=$(packaging/release_version.sh "$INPUT_VERSION")
+          echo "Building version $version"
+          echo "FM_VERSION=$version" >> "$GITHUB_ENV"
+
+      # AppleClang's libc++ lacks floating-point std::from_chars and
+      # non-experimental std::jthread (both need libc++ 20), so the game is
+      # built with Homebrew LLVM 20 and its libc++ is linked statically.
+      # Hide executable exports so its static libc++ cannot interpose on
+      # the system libc++ used by Cocoa (which otherwise aborts at startup).
+      # Keep the major fixed for reproducible builds. CMake applies the
+      # Apple SDK enum compatibility flag to HarfBuzz's CoreText backend.
+      - name: Install Homebrew LLVM 20, Ninja and ccache
+        run: |
+          brew install llvm@20 ninja ccache
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          "$LLVM_PREFIX/bin/clang++" --version
+          ls "$LLVM_PREFIX/lib/c++"
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/_deps/*-src
+          key: fetchcontent-sources-v2-${{ github.repository }}-macos-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-macos-llvm20-${{ github.sha }}
+          restore-keys: ccache-macos-llvm20-
+
+      - name: Configure
+        run: |
+          # shellcheck disable=SC2086 # FM_PACKAGE_OPTIONS is a flag list
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+            -DBUILD_TESTING=${{ inputs.run-tests && 'ON' || 'OFF' }} \
+            -DFM_VERSION="$FM_VERSION" \
+            -DCMAKE_C_COMPILER="$LLVM_PREFIX/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$LLVM_PREFIX/bin/clang++" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_EXE_LINKER_FLAGS=-nostdlib++ -Wl,-no_exported_symbols $LLVM_PREFIX/lib/c++/libc++.a $LLVM_PREFIX/lib/c++/libc++abi.a" \
+            $FM_PACKAGE_OPTIONS
+
+      - name: Build
+        run: cmake --build build --parallel 3 ${{ !inputs.run-tests && '--target FootballManagement fm_lab' || '' }}
+
+      - name: Check the game links no Homebrew libraries
+        run: |
+          exe=build/src/Player12.app/Contents/MacOS/Player12
+          otool -L "$exe"
+          if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "::error::Player12 links a library that is not part of macOS"
+            exit 1
+          fi
+          # libc++ must be the static Homebrew copy, never the system dylib.
+          if otool -L "$exe" | grep -E 'libc\+\+|libunwind'; then
+            echo "::error::Player12 links a dynamic libc++/libunwind"
+            exit 1
+          fi
+
+      - name: Verify test executable starts
+        if: inputs.run-tests
+        run: |
+          otool -L build/test/core_unit_tests
+          build/test/core_unit_tests --gtest_list_tests
+
+      - name: Test (headless, excluding playtest/monkey/slow)
+        if: inputs.run-tests
+        run: >
+          ctest --test-dir build --output-on-failure --parallel 2
+          --timeout 900 -L "unit|scenario" -LE "$CTEST_LABEL_EXCLUDE"
+
+      - name: Package (zip with Player12.app)
+        run: cpack --config build/CPackConfig.cmake -B dist
+
+      - name: Smoke test extracted package
+        run: |
+          mkdir -p "$RUNNER_TEMP/extract"
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/extract"
+          pkg=$(find "$RUNNER_TEMP/extract" -mindepth 1 -maxdepth 1 -type d)
+          codesign --verify --deep --strict --verbose=2 "$pkg/Player12.app"
+          packaging/smoke_test.sh "$pkg" \
+            "$pkg/Player12.app/Contents/MacOS/Player12" \
+            "$HOME/Library/Application Support/FlavioMili/FootballManagement"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  windows:
+    name: Windows x86_64 (clang-cl, portable ZIP)
+    runs-on: windows-2022
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version=$(packaging/release_version.sh "$INPUT_VERSION")
+          echo "Building version $version"
+          echo "FM_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/_deps/*-src
+          key: fetchcontent-sources-v2-${{ github.repository }}-windows-${{ hashFiles('CMakeLists.txt') }}
+
+      # Ninja with Visual Studio's own clang-cl: unlike the Visual Studio
+      # generator it accepts a compiler launcher (ccache) and compiles the
+      # files of one target in parallel.
+      - name: Install ccache
+        run: choco install ccache --no-progress -y
+
+      - name: Set up the MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          Get-ChildItem env: |
+            Where-Object { $before[$_.Name] -cne $_.Value } |
+            ForEach-Object { "$($_.Name)=$($_.Value)" >> $env:GITHUB_ENV }
+          $clang = "$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe" -replace '\\', '/'
+          "FM_CLANG_CL=$clang" >> $env:GITHUB_ENV
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-windows-clangcl-${{ github.sha }}
+          restore-keys: ccache-windows-clangcl-
+
+      # The unit tests use POSIX headers (unistd.h, setenv), so Windows builds
+      # the game and the balance lab only. PowerShell keeps Git Bash's own
+      # link.exe out of the toolchain search.
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake -S . -B build -G Ninja
+          "-DCMAKE_BUILD_TYPE=$env:CMAKE_BUILD_TYPE"
+          "-DCMAKE_C_COMPILER=$env:FM_CLANG_CL"
+          "-DCMAKE_CXX_COMPILER=$env:FM_CLANG_CL"
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DBUILD_TESTING=OFF
+          "-DFM_VERSION=$env:FM_VERSION"
+          $env:FM_PACKAGE_OPTIONS.Split(" ")
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel 4 --target FootballManagement fm_lab
+
+      - name: Compile cache statistics
+        run: ccache --show-stats
+
+      # Chocolatey ships an unrelated cpack.exe earlier in PATH: use CMake's.
+      - name: Package (zip)
+        run: |
+          cpack="$(dirname "$(command -v cmake)")/cpack"
+          "$cpack" -C "$CMAKE_BUILD_TYPE" --config build/CPackConfig.cmake -B dist
+
+      - name: Smoke test extracted package
+        run: |
+          extract="$(cygpath -u "$RUNNER_TEMP")/extract"
+          mkdir -p "$extract"
+          7z x -y -o"$(cygpath -w "$extract")" dist/*.zip > /dev/null
+          pkg=$(find "$extract" -mindepth 1 -maxdepth 1 -type d)
+          test -s "$pkg/Player12.exe"
+          test -s "$pkg/assets/db/schema.sql"
+          test -s "$pkg/assets/config/stats_config.json"
+          test -s "$pkg/README.txt"
+          test -s "$pkg/licenses/LICENSE"
+          # Hosted runners already have VC++ installed, so launching alone
+          # would hide a broken extract-and-play package. Inspect PE imports.
+          readobj=$(command -v llvm-readobj || true)
+          if [[ -z "$readobj" ]]; then
+            readobj=$(find '/c/Program Files/Microsoft Visual Studio/2022' \
+              -name llvm-readobj.exe -print -quit)
+          fi
+          if [[ -z "$readobj" && -x '/c/Program Files/LLVM/bin/llvm-readobj.exe' ]]; then
+            readobj='/c/Program Files/LLVM/bin/llvm-readobj.exe'
+          fi
+          test -n "$readobj"
+          "$readobj" --coff-imports "$pkg/Player12.exe" > "$extract/imports.txt"
+          cat "$extract/imports.txt"
+          if grep -Ei 'Name: (MSVCP|MSVCR|VCRUNTIME|CONCRT|SDL3|freetype|harfbuzz|sqlite3).*\.dll' "$extract/imports.txt"; then
+            echo "::error::Portable package imports an unbundled non-system runtime"
+            exit 1
+          fi
+          packaging/smoke_test.sh "$pkg" "$pkg/Player12.exe" \
+            "$(cygpath -u "$APPDATA")/FlavioMili/FootballManagement"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
