@@ -127,6 +127,36 @@ TEST(LanguageFilesTest, BothLanguagesHaveTheSameKeysAndPlaceholders)
   }
 }
 
+TEST_F(LanguageFormatTest, BrazilianPortuguesePackAndEnglishFallback)
+{
+  const auto english = languageFile("English.json");
+  const auto brazilian = languageFile("Brazilian.json");
+  ASSERT_FALSE(brazilian.empty());
+  for (const auto& [key, value] : brazilian.items())
+  {
+    ASSERT_TRUE(english.contains(key)) << key;
+    ASSERT_TRUE(value.is_string()) << key;
+    const auto en = english.at(key).get<std::string>();
+    const auto br = value.get<std::string>();
+    EXPECT_EQ(positionalIndices(en), positionalIndices(br)) << key;
+    if (positionalIndices(en).empty())
+      EXPECT_EQ(printfConversions(en), printfConversions(br)) << key;
+  }
+  auto& manager = LanguageManager::instance();
+  ASSERT_TRUE(manager.loadLanguage(Language::BR));
+  EXPECT_EQ(manager.current(), Language::BR);
+  EXPECT_FALSE(manager.status().file_failed);
+  EXPECT_EQ(manager.status().missing_keys, english.size() - brazilian.size());
+  EXPECT_STREQ(LOC("MENU_NEW_GAME"), "Novo jogo");
+  EXPECT_EQ(NumberFormat::grouped(38'500), "38.500");
+  EXPECT_EQ(NumberFormat::decimal(7.25, 1), "7,2");
+  for (const auto& [key, value] : english.items())
+  {
+    if (!brazilian.contains(key))
+      EXPECT_EQ(std::string(LOC(key.c_str())), value.get<std::string>()) << key;
+  }
+}
+
 TEST(LanguageFilesTest, EveryPackLeagueAndCupHasADisplayName)
 {
   ASSERT_TRUE(LanguageManager::instance().loadLanguage(Language::EN));
