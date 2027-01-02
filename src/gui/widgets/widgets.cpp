@@ -56,6 +56,7 @@ bool drawTextFitted(ImDrawList* drawList, ImVec2 position, ImU32 color,
   constexpr std::string_view ELLIPSIS = "…";
   const float ellipsisWidth =
       ImGui::CalcTextSize(ELLIPSIS.data(), ELLIPSIS.data() + ELLIPSIS.size()).x;
+  if (maxWidth < ellipsisWidth) return true;
   // Longest prefix (on a UTF-8 boundary) that leaves room for the ellipsis.
   const auto isContinuation = [](char character)
   {
@@ -106,13 +107,17 @@ void pageHeader(const char* title, const char* subtitle)
 {
   {
     Theme::ScopedText heading(Theme::Text::HEADING);
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(title);
+    ImGui::PopTextWrapPos();
   }
   if (subtitle != nullptr && *subtitle != '\0')
   {
     Theme::ScopedText small(Theme::Text::SMALL);
     ImGui::PushStyleColor(ImGuiCol_Text, Theme::palette().muted);
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(subtitle);
+    ImGui::PopTextWrapPos();
     ImGui::PopStyleColor();
   }
   ImGui::Dummy(ImVec2(0.0f, scaled(Theme::Space::XS)));
@@ -121,9 +126,7 @@ void pageHeader(const char* title, const char* subtitle)
 void sectionLabel(const char* text)
 {
   Theme::ScopedText caption(Theme::Text::CAPTION);
-  ImGui::PushStyleColor(ImGuiCol_Text, Theme::palette().muted);
-  ImGui::TextUnformatted(text);
-  ImGui::PopStyleColor();
+  textFitted(text, ImGui::GetContentRegionAvail().x, Theme::palette().muted);
 }
 
 namespace
@@ -670,7 +673,36 @@ bool styledButton(const char* label, ImVec2 size, ButtonSize buttonSize,
   ImGui::PushStyleColor(ImGuiCol_Text, text);
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                       ImVec2(scaled(Size::BUTTON_PADDING_X), verticalPadding));
+  const char* labelEnd = ImGui::FindRenderedTextEnd(label);
+  const std::string_view visible(label, static_cast<size_t>(labelEnd - label));
+  const float horizontalPadding = scaled(Size::BUTTON_PADDING_X);
+  const float available = ImGui::GetContentRegionAvail().x;
+  const float actualWidth = extent.x < 0.0f
+                                ? std::max(4.0f, available + extent.x)
+                                : extent.x;
+  const bool narrow = ImGui::CalcTextSize(label, labelEnd).x >
+                      std::max(0.0f, actualWidth - 2.0f * horizontalPadding);
+  if (narrow) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
   const bool pressed = ImGui::Button(label, extent);
+  if (narrow)
+  {
+    ImGui::PopStyleColor();
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
+    const float padding = std::min(horizontalPadding,
+                                   (max.x - min.x) * 0.15f);
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->PushClipRect(min, max, true);
+    const ImU32 colour = ImGui::GetColorU32(ImGuiCol_Text);
+    const float textWidth = std::max(0.0f, max.x - min.x - 2.0f * padding);
+    const ImVec2 start(min.x + padding,
+                       min.y + (max.y - min.y -
+                                ImGui::GetTextLineHeight()) * 0.5f);
+    drawTextFitted(drawList, start, colour, visible, textWidth);
+    drawList->PopClipRect();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("%.*s", static_cast<int>(visible.size()), visible.data());
+  }
   ImGui::PopStyleVar();
   ImGui::PopStyleColor(4);
   return pressed;
@@ -1240,7 +1272,9 @@ void keyValue(const char* key, const char* value, float keyWidth)
   const float spacing = ImGui::GetStyle().ItemSpacing.x;
   const float keyTextWidth = ImGui::CalcTextSize(key).x;
   ImGui::PushStyleColor(ImGuiCol_Text, Theme::palette().muted);
+  ImGui::PushTextWrapPos(0.0f);
   ImGui::TextUnformatted(key);
+  ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();
   // Long (translated) labels push the value right; in narrow cards the value
   // moves below the label, and it always wraps instead of being clipped.

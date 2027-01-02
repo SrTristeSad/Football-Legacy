@@ -395,8 +395,17 @@ jobs:
             echo "::error::Portable package imports an unbundled non-system runtime"
             exit 1
           fi
-          packaging/smoke_test.sh "$pkg" "$pkg/Player12.exe" \
-            "$(cygpath -u "$APPDATA")/FlavioMili/FootballManagement"
+          # Verify the actual packaged translation, then launch in PT-BR.
+          python scripts/check_pt_br.py "$pkg/assets/lang"
+          user_data="$(cygpath -u "$APPDATA")/FlavioMili/FootballManagement"
+          mkdir -p "$user_data"
+          # Language::BR = 17 (persisted enum), use the minimum supported display size.
+          printf '%s\n' '{"language":17,"resolution":[1280,720],"fullscreen":false,"audio_muted":true}' > "$user_data/settings.json"
+          packaging/smoke_test.sh "$pkg" "$pkg/Player12.exe" "$user_data"
+          if grep -E 'Language file unusable|Brazilian.*lacks [1-9][0-9]* texts' "$user_data/logs/log.txt"; then
+            echo "::error::Portuguese catalogue failed to load"
+            exit 1
+          fi
 
       - name: Upload packages
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

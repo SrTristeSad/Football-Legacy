@@ -34,6 +34,7 @@
 #include "controller/game_controller.h"
 #include "database/gamedata.h"
 #include "global/logger.h"
+#include "global/language_manager.h"
 #include "global/runtime_paths.h"
 #include "gui/gui_view.h"
 #include "gui/scenes/main_game_scene.h"
@@ -123,6 +124,7 @@ struct SettingsRestore
     try
     {
       SettingsManager::instance()->get() = original;
+      LanguageManager::instance().loadLanguage(original.language);
       SettingsManager::instance()->save();
     }
     catch (const std::exception& error)
@@ -315,13 +317,17 @@ TEST(TablesUiTest, SavedColumnViewsSurviveReloadAndWideWindows)
   frames(view, 2);
 }
 
-TEST(TablesUiTest, StandingsRunInRendersAtEverySize)
+TEST(TablesUiTest, BrazilianPortugueseTablesRenderAtEverySize)
 {
   SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
   Logger::init();
   const SlotCleanup slot{uniqueSlot(1)};
   const SettingsRestore restore;
-  SettingsManager::instance()->get().hidden_columns.clear();
+  auto& settings = SettingsManager::instance()->get();
+  settings.hidden_columns.clear();
+  settings.language = Language::BR;
+  ASSERT_TRUE(LanguageManager::instance().loadLanguage(Language::BR));
+  ASSERT_EQ(LanguageManager::instance().status().missing_keys, 0U);
   GameController controller;
   controller.newGame(slot.slot, WORLD_SEED);
   const TeamID club = controller.getTeams().front().get().getId();
@@ -354,7 +360,16 @@ TEST(TablesUiTest, StandingsRunInRendersAtEverySize)
       std::cout << "  " << line << '\n';
     EXPECT_FALSE(clinch.empty());
     expectNoHorizontalScroll(tag);
-    capture(view, std::string("tables_standings_") + tag + ".bmp");
+    capture(view, std::string("ptbr_standings_") + tag + ".bmp");
+    for (const auto& [section, name] :
+         {std::pair{NavSection::SQUAD, "squad"},
+          std::pair{NavSection::SCOUTING, "scouting"}})
+    {
+      Navigation::open(&view, section);
+      frames(view, 4);
+      expectNoHorizontalScroll(name);
+      capture(view, std::string("ptbr_") + name + "_" + tag + ".bmp");
+    }
   }
   setUiScale(view, 0.0f);
   resize(view, 1280, 720);
